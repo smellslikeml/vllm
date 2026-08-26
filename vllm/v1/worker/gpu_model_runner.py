@@ -6259,6 +6259,10 @@ class GPUModelRunner(
                     slot_mapping=slot_mappings,
                 ),
             ):
+                if getattr(self, "bwap_manager", None) is not None:
+                    # Set the per-request BWAP row phase for this decode step
+                    # before the forward reads it in the MLP hooks.
+                    self.bwap_manager.prepare_from_runner(self)
                 outputs = self.model(
                     input_ids=input_ids,
                     positions=positions,

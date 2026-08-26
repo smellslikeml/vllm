@@ -6,13 +6,22 @@ Training-free, activation-aware FFN neuron pruning for gated-MLP LLMs from
 "Batch-wise Adaptive Pruning: Periodic Neuron Activation-Aware Weight
 Pruning for Language Reasoning Models" (arXiv:2608.14003, COLM 2026).
 
-This module implements Phase 1 (activation masking, the correctness
-reference) and Phase 2a (gather-GEMM, the throughput path). CUDA-graph
-capture (Phase 2b) is intentionally deferred: under vLLM's compiled +
-piecewise-cudagraph path, between-replay buffer updates are only visible
-when threaded as dynamic graph inputs or via a custom op reading
-persistent buffers. The gathered weights live as plain tensors on
-:class:`BWAPLayerState` to leave that extension seam open.
+Implements Phase 1 (activation masking, the correctness reference) and Phase 2a
+(gather-GEMM, the throughput path). CUDA-graph capture (Phase 2b) is
+intentionally deferred: under vLLM's compiled + piecewise-cudagraph path,
+between-replay buffer updates are only visible when threaded as dynamic graph
+inputs or via a custom op reading persistent buffers. The gathered weights live
+as plain tensors on :class:`BWAPLayerState` to leave that extension seam open.
+
+**Scheduling is per request, not global.** The step count for each request is
+``seq_len - prompt_len`` (its own decode position), so under continuous batching
+a late-joining request runs its own ``T_init`` warmup rather than being pruned
+immediately with a mask built from other requests' activations. Each decode
+forward gates its batch rows by phase: rows still exploring contribute to the
+shared importance score; rows past warmup have the shared mask applied. This
+mirrors the SGLang reference (per-request ``compute_row_modes`` gating that,
+under a synchronized decode batch, reduces exactly to the paper's global
+schedule).
 """
 
 from typing import TYPE_CHECKING, Any
@@ -31,12 +40,12 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Schedule constants from arXiv:2608.14003 (§3.3, App. L/N): T_init dense
-# warmup steps seed the mask; the mask is refreshed every T_trans steps
-# after T_E dense exploration steps (T_trans = T_E + T_p).
+# Schedule constants from arXiv:2608.14003 (§3.3, App. L/N): T_init dense warmup
+# steps seed the mask; thereafter each request alternates T_prune sparse steps
+# and T_explore dense steps (transition period T_trans = T_prune + T_explore).
 BWAP_WARMUP_STEPS = 64  # T_init
-BWAP_PRUNE_INTERVAL = 20  # T_trans
-BWAP_EXPLORE_STEPS = 2  # T_E
+BWAP_PRUNE_STEPS = 18  # T_prune
+BWAP_EXPLORE_STEPS = 2  # T_explore
 
 
 def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
@@ -99,6 +108,23 @@ def fused_pruned_mlp(
     return F.linear(silu_and_mul(F.linear(x, gate_up_k)), down_k)
 
 
+def compute_row_modes(
+    steps: torch.Tensor, *, t_init: int, t_prune: int, t_trans: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-request (prune_rows, collect_rows) boolean masks from decode steps.
+
+    A request explores (collects, no prune) for its first ``t_init`` steps, then
+    alternates ``t_prune`` sparse steps and ``t_trans - t_prune`` explore steps.
+    ``collect_rows`` is the exact complement of ``prune_rows``: a row either
+    contributes to the shared score this step or has the mask applied to it.
+    ``torch`` int ``%`` is non-negative; ``in_init`` rows are excluded anyway.
+    """
+    in_init = steps < t_init
+    cycle_pos = (steps - t_init) % t_trans
+    prune_rows = (~in_init) & (cycle_pos < t_prune)
+    return prune_rows, ~prune_rows
+
+
 def is_gated_mlp(module: nn.Module) -> bool:
     """Whether the module has the gated-MLP shape BWAP hooks into."""
     return all(
@@ -113,8 +139,8 @@ def check_bwap_eligibility(mlp: Any) -> str | None:
         mlp: A module satisfying :func:`is_gated_mlp`.
 
     Returns:
-        None if eligible, otherwise a human-readable reason for falling
-        back to the dense forward.
+        None if eligible, otherwise a human-readable reason for falling back to
+        the dense forward.
     """
     if not isinstance(mlp.act_fn, SiluAndMul):
         return "activation is not SiluAndMul"
@@ -129,109 +155,220 @@ def check_bwap_eligibility(mlp: Any) -> str | None:
 
 
 class BWAPLayerState:
-    """Per-layer BWAP state: importance memory, mask, and gathered weights.
+    """Per-layer BWAP state: importance memory, shared mask, gathered weights.
 
-    Attached to an eligible MLP module as ``mlp.bwap_state``; the module's
-    forward delegates here when present. The mask is shared across the
-    batch and rebuilt from a max-aggregated importance memory, so the
-    gather cost of Phase 2a is amortized over the prune interval.
+    Attached to an eligible MLP as ``mlp.bwap_state``; the MLP forward delegates
+    here. The per-row phase for the current step is read from the shared
+    :class:`BWAPManager` (set once per forward), so a single manager drives every
+    layer. The mask is rebuilt lazily and version-gated: exploration updates the
+    importance memory (bumping ``mem_version``), and the next step that needs the
+    mask rematerializes it (and, if fused, re-gathers the retained weights).
     """
 
-    def __init__(
-        self,
-        mlp: Any,
-        sparsity: float,
-        fused: bool,
-        warmup_steps: int = BWAP_WARMUP_STEPS,
-        prune_interval: int = BWAP_PRUNE_INTERVAL,
-        explore_steps: int = BWAP_EXPLORE_STEPS,
-    ) -> None:
+    def __init__(self, mlp: Any, manager: "BWAPManager") -> None:
         self.gate_up_proj = mlp.gate_up_proj
         self.down_proj = mlp.down_proj
         self.act_fn = mlp.act_fn
         self.d_ff = mlp.down_proj.weight.shape[1]
+        self.manager = manager
         # k = round((1 - rho) * D_ff) retained neurons (arXiv:2608.14003).
-        self.k = min(max(int(round((1.0 - sparsity) * self.d_ff)), 1), self.d_ff)
-        self.fused = fused
-        self.warmup_steps = warmup_steps
-        self.prune_interval = prune_interval
-        self.explore_steps = explore_steps
-        self.step = 0
-        self.mask_version = 0
+        self.k = manager.k_for(self.d_ff)
         self.memory: torch.Tensor | None = None
         self.mask: torch.Tensor | None = None
         self.keep_idx: torch.Tensor | None = None
+        self.mem_version = 0
+        self.mask_version = -1
         self.gate_up_k: torch.Tensor | None = None
         self.down_k: torch.Tensor | None = None
 
-    def _cycle_pos(self) -> int:
-        return (self.step - self.warmup_steps) % self.prune_interval
-
-    def _is_dense_step(self) -> bool:
-        return self.step < self.warmup_steps or self._cycle_pos() < self.explore_steps
-
-    def _is_refresh_step(self) -> bool:
-        if self.step < self.warmup_steps:
-            return self.step == self.warmup_steps - 1
-        return self._cycle_pos() == self.explore_steps - 1
-
     def _update_memory(self, z: torch.Tensor) -> None:
-        # Row-wise l2-normalize per token, then take the elementwise max
-        # across the active rows of the batch (Eq. 2 + batch aggregation,
-        # arXiv:2608.14003). In the eager path the forward batch contains
-        # only active (un-finished) rows, so no padding/EOS filtering is
-        # needed. The 1/sqrt(T) length debias is monotonic and does not
-        # change the top-k ranking, so it is omitted.
+        # Row-wise l2-normalize per token, then elementwise max across the given
+        # rows (Eq. 2 + batch max-aggregation, arXiv:2608.14003). The 1/sqrt(T)
+        # length debias is monotonic and does not change the top-k ranking, so it
+        # is omitted. Cumulative max within a request's lifetime matches the
+        # reference; per-request reset happens via the manager on a new request.
+        if z.shape[0] == 0:
+            return
         z_bar = z / (z.norm(dim=-1, keepdim=True) + 1e-6)
         s = z_bar.abs().amax(dim=0)
-        # Activation memory: elementwise max across update phases.
-        self.memory = s if self.memory is None else torch.maximum(self.memory, s)
+        self.memory = s.detach() if self.memory is None else torch.maximum(self.memory, s)
+        self.mem_version += 1
 
-    def _refresh_mask(self) -> None:
-        assert self.memory is not None
-        self.keep_idx = torch.topk(self.memory, self.k).indices.sort().values
-        self.mask = torch.zeros_like(self.memory)
-        self.mask[self.keep_idx] = 1.0
-        self.mask_version += 1
-        if self.fused:
-            self.gate_up_k, self.down_k = gather_ffn_weights(
-                self.gate_up_proj.weight,
-                self.down_proj.weight,
-                self.keep_idx,
-                self.d_ff,
-            )
+    def _mask_for(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Rematerialize the shared keep-mask (and gathered weights) if stale."""
+        if self.mask is None or self.mask_version != self.mem_version:
+            if self.memory is None:
+                # No scores yet: an all-ones mask reproduces the dense output.
+                self.mask = torch.ones(self.d_ff, dtype=torch.float32, device=device)
+                self.keep_idx = None
+                self.gate_up_k = self.down_k = None
+            else:
+                self.keep_idx = torch.topk(self.memory, self.k).indices.sort().values
+                self.mask = torch.zeros(self.d_ff, dtype=torch.float32, device=device)
+                self.mask[self.keep_idx] = 1.0
+                if self.manager.fused:
+                    self.gate_up_k, self.down_k = gather_ffn_weights(
+                        self.gate_up_proj.weight,
+                        self.down_proj.weight,
+                        self.keep_idx,
+                        self.d_ff,
+                    )
+            self.mask_version = self.mem_version
+        return self.mask.to(dtype)
+
+    def reset(self) -> None:
+        """Drop per-request importance state (called when the batch turns over)."""
+        self.memory = None
+        self.mask = None
+        self.keep_idx = None
+        self.mem_version = 0
+        self.mask_version = -1
+        self.gate_up_k = self.down_k = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Run the BWAP forward for this layer and advance the schedule."""
-        dense = self._is_dense_step()
-        refresh = dense and self._is_refresh_step()
-        self.step += 1
-        if not dense and self.mask is not None:
-            if self.fused:
-                assert self.gate_up_k is not None and self.down_k is not None
-                return fused_pruned_mlp(x, self.gate_up_k, self.down_k)
+        """Run the BWAP forward for this layer using the manager's row phases."""
+        m = self.manager
+        prune_rows = m.prune_rows
+        # Dense + collect when not a clean per-request decode step: prompt/extend
+        # forwards, or a row-count mismatch (e.g. speculative decode packs
+        # multiple tokens per request). This is the s0/exploration collection.
+        if prune_rows is None or x.shape[0] != prune_rows.shape[0]:
             gate_up, _ = self.gate_up_proj(x)
-            z = self.act_fn(gate_up) * self.mask
+            z = self.act_fn(gate_up)
+            self._update_memory(z)
             out, _ = self.down_proj(z)
             return out
+
+        # All-prune fast path: whole batch pruning with a shared mask -> k-wide
+        # gather-GEMM (Phase 2a). Falls through if the mask has no scores yet.
+        if m.all_prune and self.fused_ready:
+            self._mask_for(x.device, x.dtype)
+            if self.gate_up_k is not None:
+                return fused_pruned_mlp(x, self.gate_up_k, self.down_k)
+
+        # Mixed / masked path: full GEMMs, gate each row by its phase.
         gate_up, _ = self.gate_up_proj(x)
         z = self.act_fn(gate_up)
-        self._update_memory(z)
-        if refresh:
-            self._refresh_mask()
+        if m.has_collect:
+            self._update_memory(z[m.collect_rows])
+        if m.has_prune:
+            mask = self._mask_for(x.device, x.dtype)
+            gate = prune_rows.view(-1, *([1] * (z.dim() - 1)))
+            z = torch.where(gate, z * mask, z)
         out, _ = self.down_proj(z)
         return out
 
+    @property
+    def fused_ready(self) -> bool:
+        return self.manager.fused
+
 
 class BWAPManager:
-    """Constructs and attaches per-layer BWAP state to eligible MLPs."""
+    """Owns the per-request schedule and every layer's BWAP state.
 
-    def __init__(self, sparsity: float, fused: bool) -> None:
+    ``prepare_from_runner`` is called once per forward (before the model runs) to
+    set the per-row phase for this step from the batch's per-request decode
+    positions; every :class:`BWAPLayerState` then reads that shared phase.
+    """
+
+    def __init__(
+        self,
+        sparsity: float,
+        fused: bool,
+        warmup_steps: int = BWAP_WARMUP_STEPS,
+        prune_steps: int = BWAP_PRUNE_STEPS,
+        explore_steps: int = BWAP_EXPLORE_STEPS,
+    ) -> None:
         if not 0.0 <= sparsity < 1.0:
             raise ValueError(f"bwap_sparsity must be in [0, 1), got {sparsity}.")
         self.sparsity = sparsity
         self.fused = fused
+        self.t_init = warmup_steps
+        self.t_prune = prune_steps
+        self.t_trans = prune_steps + explore_steps
         self.layer_states: list[BWAPLayerState] = []
+        # Per-request prompt length, recorded while the request is still
+        # prefilling; decode step = seq_len - prompt_len thereafter.
+        self.prompt_lens: dict[str, int] = {}
+        self._seen: set[str] = set()
+        # Current-step per-row phase (set by prepare_from_runner).
+        self.prune_rows: torch.Tensor | None = None
+        self.collect_rows: torch.Tensor | None = None
+        self.has_prune = False
+        self.has_collect = False
+        self.all_prune = False
+
+    def k_for(self, d_ff: int) -> int:
+        return min(max(int(round((1.0 - self.sparsity) * d_ff)), 1), d_ff)
+
+    def prepare(
+        self,
+        req_ids: list[str],
+        seq_lens: torch.Tensor,
+        prompt_lens: torch.Tensor,
+        is_decode: bool,
+    ) -> None:
+        """Set the per-row phase from this forward's batch (pure, testable).
+
+        Args:
+            req_ids: Request ids for the ``num_reqs`` rows.
+            seq_lens: Per-request sequence length, shape [num_reqs].
+            prompt_lens: Per-request prompt length, shape [num_reqs].
+            is_decode: Whether this is a one-token-per-request decode forward.
+        """
+        if not is_decode or seq_lens.numel() == 0:
+            # Prompt/extend (or empty): stay dense; the layer collects from all
+            # rows via its row-count-mismatch path.
+            self.prune_rows = self.collect_rows = None
+            self.has_prune = False
+            self.has_collect = True
+            self.all_prune = False
+            return
+        steps = (seq_lens - prompt_lens).clamp_min(0)
+        self.prune_rows, self.collect_rows = compute_row_modes(
+            steps, t_init=self.t_init, t_prune=self.t_prune, t_trans=self.t_trans
+        )
+        self.has_prune = bool(self.prune_rows.any())
+        self.has_collect = bool(self.collect_rows.any())
+        self.all_prune = self.has_prune and not self.has_collect
+
+    def prepare_from_runner(self, runner: Any) -> None:
+        """Wire :meth:`prepare` to the vLLM GPU model runner (eager path).
+
+        NOTE: this is the vLLM-version-specific coupling — the exact fields for
+        per-request seq/prompt lengths and the decode/extend split need
+        validation against a live server (the CUDA-graph 2b path is separate).
+        Kept in one place so the runner diff is a single guarded call.
+        """
+        ib = getattr(runner, "input_batch", None)
+        num_reqs = getattr(ib, "num_reqs", 0) if ib is not None else 0
+        if num_reqs == 0:
+            self.prepare([], runner.seq_lens[:0], runner.seq_lens[:0], is_decode=False)
+            return
+        req_ids = list(ib.req_ids[:num_reqs])
+        seq_lens = runner.seq_lens[:num_reqs]
+        # Record/refresh prompt_len while a request is still prefilling; once it
+        # is decoding, seq_len - prompt_len is its own decode step. num_prompt
+        # tokens is the stable per-request prompt length in the persistent batch.
+        num_prompt = getattr(ib, "num_prompt_tokens", None)
+        prompt_list = []
+        for i, rid in enumerate(req_ids):
+            pl = int(num_prompt[i]) if num_prompt is not None else int(seq_lens[i])
+            self.prompt_lens[rid] = pl
+            prompt_list.append(pl)
+        prompt_lens = torch.tensor(
+            prompt_list, device=seq_lens.device, dtype=seq_lens.dtype
+        )
+        # One token per request => decode; otherwise treat as prompt/extend.
+        num_tokens = int(getattr(runner, "_num_input_tokens", num_reqs) or num_reqs)
+        is_decode = num_tokens == num_reqs
+        # Drop finished requests from the prompt-len table to bound growth.
+        live = set(req_ids)
+        stale = self._seen - live
+        for rid in stale:
+            self.prompt_lens.pop(rid, None)
+        self._seen = live
+        self.prepare(req_ids, seq_lens, prompt_lens, is_decode=is_decode)
 
     @classmethod
     def maybe_attach(
@@ -239,15 +376,8 @@ class BWAPManager:
     ) -> "BWAPManager":
         """Attach a :class:`BWAPLayerState` to every eligible gated MLP.
 
-        Ineligible layers (quantized, biased, TP > 1, non-SiluAndMul) are
-        skipped with a warning and keep the original dense forward.
-
-        Args:
-            model: The loaded model (top-level module).
-            model_config: The vLLM ModelConfig carrying the BWAP knobs.
-
-        Returns:
-            The manager holding all attached per-layer states.
+        Ineligible layers (quantized, biased, TP > 1, non-SiluAndMul) are skipped
+        with a warning and keep the original dense forward.
         """
         manager = cls(
             sparsity=model_config.bwap_sparsity,
@@ -255,9 +385,9 @@ class BWAPManager:
         )
         if not model_config.enforce_eager:
             logger.warning(
-                "BWAP is implemented for the eager path only; mask refreshes "
-                "are not visible under CUDA graph capture (Phase 2b is "
-                "deferred). Run with enforce_eager=True for correct results."
+                "BWAP is implemented for the eager path only; mask refreshes are "
+                "not visible under CUDA graph capture (Phase 2b is deferred). Run "
+                "with enforce_eager=True for correct results."
             )
         for name, module in model.named_modules():
             if not is_gated_mlp(module):
@@ -270,7 +400,7 @@ class BWAPManager:
                     reason,
                 )
                 continue
-            state = BWAPLayerState(module, manager.sparsity, manager.fused)
+            state = BWAPLayerState(module, manager)
             setattr(module, "bwap_state", state)
             manager.layer_states.append(state)
         logger.info(
