@@ -40,12 +40,14 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Schedule constants from arXiv:2608.14003 (§3.3, App. L/N): T_init dense warmup
-# steps seed the mask; thereafter each request alternates T_prune sparse steps
-# and T_explore dense steps (transition period T_trans = T_prune + T_explore).
-BWAP_WARMUP_STEPS = 64  # T_init
-BWAP_PRUNE_STEPS = 18  # T_prune
-BWAP_EXPLORE_STEPS = 2  # T_explore
+# Schedule defaults mirror the SGLang reference's validated run (arXiv:2608.14003):
+# T_init dense warmup steps seed the mask; thereafter each request alternates
+# T_prune sparse steps and T_explore dense steps. The transition period
+# T_trans = T_prune + T_explore = 20 tracks the paper's ~22-token median neuron
+# re-firing period. Tunable per run via --bwap-t-{init,explore,prune}.
+BWAP_WARMUP_STEPS = 8  # T_init
+BWAP_PRUNE_STEPS = 16  # T_prune
+BWAP_EXPLORE_STEPS = 4  # T_explore
 
 
 def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
@@ -185,8 +187,10 @@ class BWAPLayerState:
         # Row-wise l2-normalize per token, then elementwise max across the given
         # rows (Eq. 2 + batch max-aggregation, arXiv:2608.14003). The 1/sqrt(T)
         # length debias is monotonic and does not change the top-k ranking, so it
-        # is omitted. Cumulative max within a request's lifetime matches the
-        # reference; per-request reset happens via the manager on a new request.
+        # is omitted. The importance memory is a per-layer running max SHARED
+        # across requests and never reset -- matching the SGLang reference:
+        # finished requests are retired by the scheduler (they stop contributing),
+        # and the keep-mask is a shared batch mask by design.
         if z.shape[0] == 0:
             return
         z_bar = z / (z.norm(dim=-1, keepdim=True) + 1e-6)
@@ -215,15 +219,6 @@ class BWAPLayerState:
                     )
             self.mask_version = self.mem_version
         return self.mask.to(dtype)
-
-    def reset(self) -> None:
-        """Drop per-request importance state (called when the batch turns over)."""
-        self.memory = None
-        self.mask = None
-        self.keep_idx = None
-        self.mem_version = 0
-        self.mask_version = -1
-        self.gate_up_k = self.down_k = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run the BWAP forward for this layer using the manager's row phases."""
@@ -382,6 +377,9 @@ class BWAPManager:
         manager = cls(
             sparsity=model_config.bwap_sparsity,
             fused=model_config.bwap_fused,
+            warmup_steps=model_config.bwap_t_init,
+            prune_steps=model_config.bwap_t_prune,
+            explore_steps=model_config.bwap_t_explore,
         )
         if not model_config.enforce_eager:
             logger.warning(

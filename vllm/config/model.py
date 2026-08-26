@@ -257,6 +257,15 @@ class ModelConfig:
     """Whether BWAP runs the gather-GEMM path (Phase 2a) on sparse steps
     instead of the dense-masked reference path (Phase 1). Only used when
     `enable_bwap` is True."""
+    bwap_t_init: int = 8
+    """BWAP dense-exploration warmup steps before the first mask is built
+    (T_init). Only used when `enable_bwap` is True."""
+    bwap_t_explore: int = 4
+    """BWAP dense-exploration steps per refresh cycle (T_E). Only used when
+    `enable_bwap` is True."""
+    bwap_t_prune: int = 16
+    """BWAP sparse (pruned) steps per refresh cycle (T_p); the full cycle is
+    T_trans = T_E + T_p. Only used when `enable_bwap` is True."""
     return_sampling_mask: bool = False
     """Whether to return the post-processing token support for each sample."""
     max_logprobs: int = Field(default=20, ge=-1)

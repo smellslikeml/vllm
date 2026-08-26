@@ -429,6 +429,9 @@ class EngineArgs:
     enable_bwap: bool = ModelConfig.enable_bwap
     bwap_sparsity: float = ModelConfig.bwap_sparsity
     bwap_fused: bool = ModelConfig.bwap_fused
+    bwap_t_init: int = ModelConfig.bwap_t_init
+    bwap_t_explore: int = ModelConfig.bwap_t_explore
+    bwap_t_prune: int = ModelConfig.bwap_t_prune
     return_sampling_mask: bool = ModelConfig.return_sampling_mask
     model_weights: str = ModelConfig.model_weights
     served_model_name: str | list[str] | None = ModelConfig.served_model_name
@@ -913,6 +916,9 @@ class EngineArgs:
         model_group.add_argument("--enable-bwap", **model_kwargs["enable_bwap"])
         model_group.add_argument("--bwap-sparsity", **model_kwargs["bwap_sparsity"])
         model_group.add_argument("--bwap-fused", **model_kwargs["bwap_fused"])
+        model_group.add_argument("--bwap-t-init", **model_kwargs["bwap_t_init"])
+        model_group.add_argument("--bwap-t-explore", **model_kwargs["bwap_t_explore"])
+        model_group.add_argument("--bwap-t-prune", **model_kwargs["bwap_t_prune"])
         model_group.add_argument(
             "--served-model-name", **model_kwargs["served_model_name"]
         )
@@ -1788,6 +1794,9 @@ class EngineArgs:
             enable_bwap=self.enable_bwap,
             bwap_sparsity=self.bwap_sparsity,
             bwap_fused=self.bwap_fused,
+            bwap_t_init=self.bwap_t_init,
+            bwap_t_explore=self.bwap_t_explore,
+            bwap_t_prune=self.bwap_t_prune,
             return_sampling_mask=self.return_sampling_mask,
             max_logprobs=self.max_logprobs,
             logprobs_mode=self.logprobs_mode,
