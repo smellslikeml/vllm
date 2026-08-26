@@ -11,6 +11,7 @@ on:
         options:
           - anthropic
           - zai
+          - moonshot
       model:
         description: 'Specific model name (empty = provider default).'
         required: false
@@ -23,6 +24,10 @@ on:
         description: 'Optional arxiv_id to implement directly (bypasses selection).'
         required: false
         default: ''
+      publish:
+        description: 'pr (default) or branch — under branch mode, produces a fork branch without opening PR/Issue (v1.7.11+).'
+        required: false
+        default: 'pr'
       claude-timeout:
         description: 'Wall-clock seconds for the Claude Code agent calls.'
         required: false
@@ -31,6 +36,10 @@ on:
         description: 'Optional hand-crafted implementation spec (landing-zone-to-PR mode). Overrides suggested_experiment.'
         required: false
         default: ''
+      mode:
+        description: 'recommend (default) or brief — brief = lead-content IS the spec (no ranker/paper anchor).'
+        required: false
+        default: 'recommend'
 
 jobs:
   recommend:
@@ -48,22 +57,27 @@ jobs:
         env:
           ANTHROPIC_API_KEY_SECRET: ${{ secrets.ANTHROPIC_API_KEY }}
           ZAI_API_KEY_SECRET: ${{ secrets.ZAI_API_KEY }}
+          MOONSHOT_API_KEY_SECRET: ${{ secrets.MOONSHOT_API_KEY }}
           MODEL_INPUT: ${{ inputs.model }}
         run: |
           if [ "${{ inputs.provider }}" = "zai" ]; then
             echo "ANTHROPIC_AUTH_TOKEN=$ZAI_API_KEY_SECRET" >> "$GITHUB_ENV"
+          elif [ "${{ inputs.provider }}" = "moonshot" ]; then
+            echo "ANTHROPIC_AUTH_TOKEN=$MOONSHOT_API_KEY_SECRET" >> "$GITHUB_ENV"
           else
             echo "ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY_SECRET" >> "$GITHUB_ENV"
           fi
           if [ -n "$MODEL_INPUT" ]; then
             echo "ANTHROPIC_MODEL=$MODEL_INPUT" >> "$GITHUB_ENV"
           fi
-      - uses: remyxai/outrider@feat/lead-implementation-spec
+      - uses: remyxai/outrider@v1
         with:
-          interest-id: d53f77f5-f1c8-4816-89e9-51fef2f78bb5
+          interest-id: 6998975a-5301-43f0-bb61-9560ad933cb0
           rate-limit-days: '0'
           search-method: ${{ inputs.search-method }}
           pin-arxiv: ${{ inputs.pin-arxiv }}
+          publish: ${{ inputs.publish }}
           claude-timeout: ${{ inputs.claude-timeout }}
           lead-content: ${{ inputs.lead-content }}
-          model-base-url: ${{ inputs.provider == 'zai' && 'https://api.z.ai/api/anthropic' || '' }}
+          mode: ${{ inputs.mode }}
+          model-base-url: ${{ inputs.provider == 'zai' && 'https://api.z.ai/api/anthropic' || inputs.provider == 'moonshot' && 'https://api.moonshot.ai/anthropic' || '' }}
