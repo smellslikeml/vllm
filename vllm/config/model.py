@@ -245,6 +245,18 @@ class ModelConfig:
     flexibility."""
     enable_return_routed_experts: bool = False
     """Whether to return routed experts."""
+    enable_bwap: bool = False
+    """Whether to enable BWAP (Batch-wise Adaptive FFN Pruning), an opt-in,
+    training-free accuracy-for-throughput knob that prunes gated-MLP FFN
+    neurons under a shared batch mask (arXiv:2608.14003). Default off; the
+    eager path only (CUDA graph capture is not supported yet)."""
+    bwap_sparsity: float = 0.5
+    """Target FFN sparsity for BWAP; keeps `k = round((1 - rho) * D_ff)`
+    neurons per layer. Only used when `enable_bwap` is True."""
+    bwap_fused: bool = False
+    """Whether BWAP runs the gather-GEMM path (Phase 2a) on sparse steps
+    instead of the dense-masked reference path (Phase 1). Only used when
+    `enable_bwap` is True."""
     return_sampling_mask: bool = False
     """Whether to return the post-processing token support for each sample."""
     max_logprobs: int = Field(default=20, ge=-1)

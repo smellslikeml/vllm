@@ -426,6 +426,9 @@ class EngineArgs:
 
     model: str = ModelConfig.model
     enable_return_routed_experts: bool = ModelConfig.enable_return_routed_experts
+    enable_bwap: bool = ModelConfig.enable_bwap
+    bwap_sparsity: float = ModelConfig.bwap_sparsity
+    bwap_fused: bool = ModelConfig.bwap_fused
     return_sampling_mask: bool = ModelConfig.return_sampling_mask
     model_weights: str = ModelConfig.model_weights
     served_model_name: str | list[str] | None = ModelConfig.served_model_name
@@ -907,6 +910,9 @@ class EngineArgs:
         model_group.add_argument(
             "--enable-prompt-embeds", **model_kwargs["enable_prompt_embeds"]
         )
+        model_group.add_argument("--enable-bwap", **model_kwargs["enable_bwap"])
+        model_group.add_argument("--bwap-sparsity", **model_kwargs["bwap_sparsity"])
+        model_group.add_argument("--bwap-fused", **model_kwargs["bwap_fused"])
         model_group.add_argument(
             "--served-model-name", **model_kwargs["served_model_name"]
         )
@@ -1779,6 +1785,9 @@ class EngineArgs:
             allow_deprecated_quantization=self.allow_deprecated_quantization,
             enforce_eager=self.enforce_eager,
             enable_return_routed_experts=self.enable_return_routed_experts,
+            enable_bwap=self.enable_bwap,
+            bwap_sparsity=self.bwap_sparsity,
+            bwap_fused=self.bwap_fused,
             return_sampling_mask=self.return_sampling_mask,
             max_logprobs=self.max_logprobs,
             logprobs_mode=self.logprobs_mode,

@@ -5491,6 +5491,12 @@ class GPUModelRunner(
 
                 time_after_load = time.perf_counter()
             self.model_memory_usage = m.consumed_memory
+            if self.model_config.enable_bwap:
+                from vllm.model_executor.layers.bwap import BWAPManager
+
+                self.bwap_manager = BWAPManager.maybe_attach(
+                    self.model, self.model_config
+                )
         except torch.cuda.OutOfMemoryError as e:
             msg = (
                 "Failed to load model - not enough GPU memory. "

@@ -113,6 +113,9 @@ class LlamaMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x):
+        bwap_state = getattr(self, "bwap_state", None)
+        if bwap_state is not None:
+            return bwap_state.forward(x)
         x, _ = self.gate_up_proj(x)
         x = self.act_fn(x)
         x, _ = self.down_proj(x)
