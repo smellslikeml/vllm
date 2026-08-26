@@ -24,6 +24,7 @@ under a synchronized decode batch, reduces exactly to the paper's global
 schedule).
 """
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -110,6 +111,35 @@ def fused_pruned_mlp(
     return F.linear(silu_and_mul(F.linear(x, gate_up_k)), down_k)
 
 
+_EPS = 1e-8
+
+
+def _row_l2_normalize(z: torch.Tensor) -> torch.Tensor:
+    """L2-normalize each token's activation vector (row-wise)."""
+    return z / z.norm(dim=-1, keepdim=True).clamp_min(_EPS)
+
+
+def compute_prompt_scores(z: torch.Tensor) -> torch.Tensor:
+    """Importance over a prompt/extend forward (Eq. 2 pooled, arXiv:2608.14003).
+
+    Row-L2-normalize each token, then take the column-L2 over tokens divided by
+    ``sqrt(T)`` -- the pooled per-neuron score the SGLang reference seeds ``s0``
+    with. Distinct from decode scoring, which is a per-row max (Eq. 3).
+    """
+    z_norm = _row_l2_normalize(z.float())
+    return z_norm.norm(dim=0) / math.sqrt(max(z.shape[0], 1))
+
+
+def compute_decode_scores(z: torch.Tensor) -> torch.Tensor:
+    """Importance over decode rows: Eq. 2 per row (T=1), Eq. 3 batch max.
+
+    Each row is one token of one exploring request, so the per-sequence score is
+    the magnitude of its row-normalized activation and the batch aggregation is
+    the element-wise max across rows.
+    """
+    return _row_l2_normalize(z.float()).abs().amax(dim=0)
+
+
 def compute_row_modes(
     steps: torch.Tensor, *, t_init: int, t_prune: int, t_trans: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -151,8 +181,11 @@ def check_bwap_eligibility(mlp: Any) -> str | None:
             return "quantized FFN weights are not supported"
         if proj.bias is not None:
             return "biased FFN is not supported"
-    if get_tensor_model_parallel_world_size() != 1:
-        return "BWAP requires tp_size == 1"
+    # TP > 1 is eligible for the Phase-1 masked path: gate_up_proj shards the
+    # intermediate dim, so each rank scores and prunes its own shard's neurons
+    # with no cross-rank communication (per-shard top-k, as in the SGLang
+    # reference). Only the fused gather-GEMM needs tp_size == 1 (the manager
+    # disables it under TP).
     return None
 
 
@@ -183,19 +216,19 @@ class BWAPLayerState:
         self.gate_up_k: torch.Tensor | None = None
         self.down_k: torch.Tensor | None = None
 
-    def _update_memory(self, z: torch.Tensor) -> None:
-        # Row-wise l2-normalize per token, then elementwise max across the given
-        # rows (Eq. 2 + batch max-aggregation, arXiv:2608.14003). The 1/sqrt(T)
-        # length debias is monotonic and does not change the top-k ranking, so it
-        # is omitted. The importance memory is a per-layer running max SHARED
-        # across requests and never reset -- matching the SGLang reference:
-        # finished requests are retired by the scheduler (they stop contributing),
-        # and the keep-mask is a shared batch mask by design.
-        if z.shape[0] == 0:
-            return
-        z_bar = z / (z.norm(dim=-1, keepdim=True) + 1e-6)
-        s = z_bar.abs().amax(dim=0)
-        self.memory = s.detach() if self.memory is None else torch.maximum(self.memory, s)
+    def _update_memory(self, scores: torch.Tensor) -> None:
+        # Max-aggregate a per-neuron importance score into the running memory
+        # (arXiv:2608.14003, Eq. 3). ``scores`` comes from ``compute_prompt_scores``
+        # (Eq. 2 pooled, on a prompt/extend forward) or ``compute_decode_scores``
+        # (per-row max, on decode) -- the prompt/decode split mirrors the SGLang
+        # reference. The memory is a per-layer running max SHARED across requests
+        # and never reset: finished requests are retired by the scheduler (so they
+        # stop contributing) and the keep-mask is a shared batch mask by design.
+        self.memory = (
+            scores.detach()
+            if self.memory is None
+            else torch.maximum(self.memory, scores)
+        )
         self.mem_version += 1
 
     def _mask_for(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -224,13 +257,17 @@ class BWAPLayerState:
         """Run the BWAP forward for this layer using the manager's row phases."""
         m = self.manager
         prune_rows = m.prune_rows
-        # Dense + collect when not a clean per-request decode step: prompt/extend
-        # forwards, or a row-count mismatch (e.g. speculative decode packs
-        # multiple tokens per request). This is the s0/exploration collection.
+        # Dense path when this is not a clean per-request decode step. Two cases:
+        #  - prompt/extend (prune_rows is None): seed the mask from the pooled
+        #    prompt score s0 (Eq. 2), like the SGLang reference's PROMPT phase.
+        #  - a decode row-count mismatch (e.g. speculative decode packs multiple
+        #    tokens per request): stay dense and do NOT collect, so mislabeled
+        #    rows never enter the importance memory (matches the reference).
         if prune_rows is None or x.shape[0] != prune_rows.shape[0]:
             gate_up, _ = self.gate_up_proj(x)
             z = self.act_fn(gate_up)
-            self._update_memory(z)
+            if prune_rows is None and z.shape[0] > 0:
+                self._update_memory(compute_prompt_scores(z))
             out, _ = self.down_proj(z)
             return out
 
@@ -245,7 +282,7 @@ class BWAPLayerState:
         gate_up, _ = self.gate_up_proj(x)
         z = self.act_fn(gate_up)
         if m.has_collect:
-            self._update_memory(z[m.collect_rows])
+            self._update_memory(compute_decode_scores(z[m.collect_rows]))
         if m.has_prune:
             mask = self._mask_for(x.device, x.dtype)
             gate = prune_rows.view(-1, *([1] * (z.dim() - 1)))
@@ -273,10 +310,19 @@ class BWAPManager:
         warmup_steps: int = BWAP_WARMUP_STEPS,
         prune_steps: int = BWAP_PRUNE_STEPS,
         explore_steps: int = BWAP_EXPLORE_STEPS,
+        tp_size: int = 1,
     ) -> None:
         if not 0.0 <= sparsity < 1.0:
             raise ValueError(f"bwap_sparsity must be in [0, 1), got {sparsity}.")
         self.sparsity = sparsity
+        self.tp_size = tp_size
+        if fused and tp_size != 1:
+            logger.warning(
+                "BWAP: fused gather-GEMM requires tp_size == 1; falling back to "
+                "the Phase-1 masked path under tp_size=%d.",
+                tp_size,
+            )
+            fused = False
         self.fused = fused
         self.t_init = warmup_steps
         self.t_prune = prune_steps
@@ -371,8 +417,9 @@ class BWAPManager:
     ) -> "BWAPManager":
         """Attach a :class:`BWAPLayerState` to every eligible gated MLP.
 
-        Ineligible layers (quantized, biased, TP > 1, non-SiluAndMul) are skipped
-        with a warning and keep the original dense forward.
+        Ineligible layers (quantized, biased, non-SiluAndMul) are skipped with a
+        warning and keep the original dense forward. TP > 1 stays eligible for the
+        Phase-1 masked path (per-shard pruning); only the fused path needs TP == 1.
         """
         manager = cls(
             sparsity=model_config.bwap_sparsity,
@@ -380,6 +427,7 @@ class BWAPManager:
             warmup_steps=model_config.bwap_t_init,
             prune_steps=model_config.bwap_t_prune,
             explore_steps=model_config.bwap_t_explore,
+            tp_size=get_tensor_model_parallel_world_size(),
         )
         if not model_config.enforce_eager:
             logger.warning(

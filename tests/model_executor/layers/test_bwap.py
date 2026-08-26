@@ -132,14 +132,14 @@ def test_gather_ffn_weights_pairs_gate_and_up_rows() -> None:
 # --- Eligibility -----------------------------------------------------------
 
 
-def test_eligibility_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_eligibility_guards() -> None:
     eligible = TinyGatedMLP(hidden_size=16, intermediate_size=32)
     assert check_bwap_eligibility(eligible) is None
 
-    monkeypatch.setattr(bwap, "get_tensor_model_parallel_world_size", lambda: 2)
-    reason = check_bwap_eligibility(eligible)
-    assert reason is not None and "tp_size" in reason
-    monkeypatch.setattr(bwap, "get_tensor_model_parallel_world_size", lambda: 1)
+    # TP > 1 stays eligible for the Phase-1 masked path (per-shard pruning); the
+    # fused gather-GEMM is what needs TP == 1, and the manager disables it there.
+    assert BWAPManager(sparsity=0.5, fused=True, tp_size=2).fused is False
+    assert BWAPManager(sparsity=0.5, fused=True, tp_size=1).fused is True
 
     reason = check_bwap_eligibility(TinyGatedMLP(16, 32, quantized=True))
     assert reason is not None and "quantized" in reason
@@ -270,7 +270,7 @@ def test_llama_mlp_forward_dispatches_to_bwap_state() -> None:
     assert mlp.gate_up_proj.num_calls == 2  # dense path not re-entered
 
 
-def test_maybe_attach_only_eligible_layers() -> None:
+def test_maybe_attach_only_eligible_layers(monkeypatch: pytest.MonkeyPatch) -> None:
     class _TinyModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -279,9 +279,15 @@ def test_maybe_attach_only_eligible_layers() -> None:
             self.other = nn.Linear(16, 16)
 
     torch.manual_seed(0)
+    monkeypatch.setattr(bwap, "get_tensor_model_parallel_world_size", lambda: 1)
     model = _TinyModel()
     model_config = SimpleNamespace(
-        bwap_sparsity=0.5, bwap_fused=False, enforce_eager=True
+        bwap_sparsity=0.5,
+        bwap_fused=False,
+        bwap_t_init=8,
+        bwap_t_explore=4,
+        bwap_t_prune=16,
+        enforce_eager=True,
     )
     manager = BWAPManager.maybe_attach(model, model_config)  # type: ignore[arg-type]
     assert isinstance(getattr(model.mlp_ok, "bwap_state", None), BWAPLayerState)
