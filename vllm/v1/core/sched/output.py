@@ -284,6 +284,13 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # Whether the KV pool is under allocation pressure this step, so the
+    # worker's RankKV score pass is worth its cost (see
+    # ``vllm.v1.core.rankkv.RankKVConfig.capture_free_frac``). False when
+    # RankKV is disabled or the pool has ample free blocks; the worker
+    # skips the score pass (and drops the step's captures) accordingly.
+    rankkv_capture_pressure: bool = False
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

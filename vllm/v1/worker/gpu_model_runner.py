@@ -226,6 +226,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+from vllm.v1.worker.rankkv_scores import RankKVScoreProducer
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
     check_ubatch_thresholds,
@@ -546,6 +547,9 @@ class GPUModelRunner(
         # Set to True after init_routed_experts_capturer() completes.
         # Prevents routed experts code from running during profiling/dummy run.
         self.routed_experts_initialized = False
+        # RankKV score producer (attention-derived eviction signals); set
+        # by init_rankkv_producer(), stays None when RankKV is disabled.
+        self._rankkv_producer: RankKVScoreProducer | None = None
         self.max_model_len = model_config.max_model_len
 
         # Always set to false after the first forward pass
@@ -4291,6 +4295,12 @@ class GPUModelRunner(
                 "after execute_model() returns None."
             )
 
+        if self._rankkv_producer is not None:
+            # Drop captures left over from an aborted step (an exception
+            # between capture and end_step would otherwise leak stale
+            # tensors into this step's score batch).
+            self._rankkv_producer.begin_step()
+
         # If ngram_gpu is used, we need to copy the scheduler_output to avoid
         # the modification has influence on the scheduler_output in engine core process.
         # The replace is much faster than deepcopy.
@@ -4899,6 +4909,34 @@ class GPUModelRunner(
                     routing_data=self.routed_experts_cpu[:total].numpy(),
                     slot_mapping=self.routed_experts_slot_mapping_cpu[:total].numpy(),
                 )
+            if self._rankkv_producer is not None:
+                if scheduler_output.rankkv_capture_pressure:
+                    # Sync path: compute the per-block RankKV score batch
+                    # from the tensors captured during forward. The step's
+                    # scheduler buffers (query_start_loc / seq_lens / block
+                    # table / slot mapping) are still valid here; they are
+                    # overwritten by the next _prepare_inputs.
+                    num_reqs = self.input_batch.num_reqs
+                    total_scheduled = scheduler_output.total_num_scheduled_tokens
+                    output.rankkv_scores = self._rankkv_producer.end_step(
+                        kv_caches=self.kv_caches,
+                        query_start_loc=self.query_start_loc.gpu[: num_reqs + 1],
+                        seq_lens=self.seq_lens[:num_reqs],
+                        block_table=self.input_batch.block_table[0].get_device_tensor(
+                            num_reqs
+                        ),
+                        slot_mapping=self.input_batch.block_table[0].slot_mapping.gpu[
+                            :total_scheduled
+                        ],
+                        num_reqs=num_reqs,
+                        num_tokens=total_scheduled,
+                    )
+                else:
+                    # No allocation pressure this step: the scheduler has
+                    # told us the score pass is not worth its cost; drop
+                    # the captures (they would be cleared by the next
+                    # begin_step anyway).
+                    self._rankkv_producer.clear_step()
             return output
 
         with record_function_or_nullcontext(
@@ -7573,6 +7611,41 @@ class GPUModelRunner(
             routing_data=device_buffer[:num_tokens].clone(),
             slot_mapping=self.routed_experts_slot_mapping_device[:num_tokens].clone(),
         )
+
+    def init_rankkv_producer(self) -> None:
+        """Initialize the RankKV score producer (attention-derived eviction
+        signals, see vllm.v1.worker.rankkv_scores).
+
+        Registers forward pre-hooks on the model's Attention layers of
+        full-attention KV-cache groups. No-op when RankKV is disabled
+        (``VLLM_RANKKV`` unset).
+        """
+        producer = RankKVScoreProducer(self.vllm_config, self.kv_cache_config)
+        if not producer.enabled:
+            return
+        if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE or (
+            self.use_async_scheduling
+        ):
+            # Forward hooks do not run on CUDA-graph replay, and only the
+            # sync scheduling path ships per-step scores; warn so the
+            # reduced signal fidelity is visible.
+            logger.warning(
+                "RankKV: CUDA graphs or async scheduling are enabled; "
+                "score capture only happens on non-replayed (eager) "
+                "steps, so accumulated attention/value signals will be "
+                "partial. Disable CUDA graphs for full fidelity."
+            )
+        if self.parallel_config.use_ubatching:
+            logger.warning(
+                "RankKV: micro-batching (DBO) is enabled; score capture "
+                "is disabled because captured tensors cannot be mapped "
+                "back to a single batch layout."
+            )
+            return
+        attn_layers = get_layers_from_vllm_config(self.vllm_config, Attention)
+        producer.attach(attn_layers)
+        self._rankkv_producer = producer
+        logger.info("RankKV score producer initialized")
 
     def init_routed_experts_capturer(self):
         logger.info(

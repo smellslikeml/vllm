@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy
+from vllm.v1.core.rankkv import RankKVConfig, compute_block_rarity
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     CrossAttentionSpec,
@@ -25,6 +26,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_cache_spec_sliding_window,
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
+from vllm.v1.outputs import RankKVScoreBatch
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
@@ -132,6 +134,7 @@ class KVCacheManager:
         pcp_world_size: int = 1,
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
+        rankkv_config: RankKVConfig | None = None,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -167,6 +170,23 @@ class KVCacheManager:
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         self.kv_cache_config = kv_cache_config
+
+        # RankKV eviction re-ranking post-process (optional). Falls back to
+        # the VLLM_RANKKV environment variable when no config is passed;
+        # disabled by default either way, and requires prefix caching (it
+        # re-ranks the prefix-cache eviction candidates).
+        self.rankkv_config = (
+            rankkv_config if rankkv_config is not None else RankKVConfig.from_env()
+        )
+        if self.rankkv_config.enabled:
+            if enable_caching:
+                self.block_pool.enable_rankkv(self.rankkv_config)
+            else:
+                logger.warning(
+                    "RankKV is enabled but prefix caching is disabled; "
+                    "the re-ranking post-process requires caching and "
+                    "will not run."
+                )
 
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
@@ -572,13 +592,37 @@ class KVCacheManager:
         We free the blocks in reverse order so that the tail blocks are evicted
         first when caching is enabled.
 
+        When the RankKV post-process is enabled, each block is first stamped
+        with the request-local token rarity of the tokens it covers (the
+        scheduler-level proxy for the paper's IDF information-value term;
+        content-determined, so prefix-reused blocks receive the same stamp).
+
         Args:
             request: The request to free the blocks.
         """
+        if self.block_pool._rankkv is not None:
+            block_size = self.coordinator.scheduler_block_size
+            tokens = request.all_token_ids
+            block_ids = self.get_block_ids(request.request_id)[0]
+            # Block index i covers tokens [i*B, (i+1)*B).
+            rarities = [
+                compute_block_rarity(tokens[i * block_size : (i + 1) * block_size])
+                for i in range(len(block_ids))
+            ]
+            self.block_pool.stamp_rankkv_rarity(block_ids, rarities)
         pins = self._partial_tail_pins.pop(request.request_id, None)
         if pins:
             self.block_pool.free_blocks(pins)
         self.coordinator.free(request.request_id)
+
+    def apply_rankkv_scores(self, batch: RankKVScoreBatch) -> None:
+        """Accumulate worker-reported per-block RankKV scores (see BlockPool).
+
+        Called by the scheduler from ``update_from_output``. No-op when the
+        post-process is disabled.
+        """
+        if self.rankkv_config.enabled:
+            self.block_pool.apply_rankkv_scores(batch)
 
     def remove_skipped_blocks(
         self,

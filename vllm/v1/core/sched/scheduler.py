@@ -1296,6 +1296,20 @@ class Scheduler(SchedulerInterface):
                 scheduled_encoder_inputs
             )
 
+        # RankKV pressure gate: report whether the KV pool is under
+        # allocation pressure so the worker skips its (comparatively
+        # expensive) score pass while eviction is nowhere near (see
+        # vllm.v1.core.rankkv.RankKVConfig.capture_free_frac).
+        rankkv_capture_pressure = False
+        if self.kv_cache_manager.rankkv_config.enabled:
+            block_pool = self.kv_cache_manager.block_pool
+            free_frac = block_pool.get_num_free_blocks() / max(
+                1, block_pool.num_gpu_blocks
+            )
+            rankkv_capture_pressure = (
+                free_frac < self.kv_cache_manager.rankkv_config.capture_free_frac
+            )
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -1316,6 +1330,7 @@ class Scheduler(SchedulerInterface):
             kv_cache_block_copies=pending_kv_cache_block_copies,
             partial_tail_offloads=pending_partial_tail_offloads,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+            rankkv_capture_pressure=rankkv_capture_pressure,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
         )
 
@@ -1817,6 +1832,13 @@ class Scheduler(SchedulerInterface):
             for rid in model_runner_output.req_ids:
                 routing_offsets[rid] = offset
                 offset += num_scheduled_tokens[rid]
+
+        # Persist per-step RankKV attention/value scores into the per-block
+        # accumulators (see vllm.v1.core.rankkv). Runs before the per-request
+        # loop so scores computed in this step are visible to any block
+        # freeing triggered by requests finishing in it.
+        if model_runner_output.rankkv_scores is not None:
+            self.kv_cache_manager.apply_rankkv_scores(model_runner_output.rankkv_scores)
 
         # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
         # the below loop can be a performance bottleneck. We should do our best

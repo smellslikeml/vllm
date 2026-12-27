@@ -25,6 +25,8 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_block_hashes,
 )
+from vllm.v1.core.rankkv import RankKVConfig, RankKVReranker
+from vllm.v1.outputs import RankKVScoreBatch
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -194,6 +196,14 @@ class BlockPool:
         self.kv_event_queue: list[KVCacheEvent] = []
 
         self.metrics_collector = metrics_collector
+
+        # RankKV re-ranking post-process (optional; None == disabled, in
+        # which case eviction follows the vanilla LRU order exactly).
+        self._rankkv: RankKVReranker | None = None
+
+    def enable_rankkv(self, rankkv_config: RankKVConfig) -> None:
+        """Enable the RankKV eviction re-ranking post-process."""
+        self._rankkv = RankKVReranker(rankkv_config)
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -660,6 +670,17 @@ class BlockPool:
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
+        # Reset stale RankKV signals from the block's previous lifetime
+        # (only maintained when the post-process is enabled): the new
+        # allocation starts with no attention mass, no value observations
+        # and no rarity stamp.
+        if self._rankkv is not None:
+            for block in ret:
+                block.rankkv_attn_mass = 0.0
+                block.rankkv_value_norm_sum = 0.0
+                block.rankkv_value_tokens = 0
+                block.rankkv_rarity = None
+
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
             for block in ret:
@@ -720,14 +741,20 @@ class BlockPool:
         """Free a list of blocks. The blocks should be ordered by their
         eviction priority, where the first block will be evicted first.
 
+        When the RankKV post-process is enabled, the freed cached blocks are
+        re-ranked together with the nearest queued cached blocks (the
+        contested region of the keep-set) before they join the free queue.
+
         Args:
             ordered_blocks: A list of blocks to free ordered by their eviction
                 priority.
         """
+        blocks_list = list(ordered_blocks)
+
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
         blocks_to_evict_first = []
-        for block in ordered_blocks:
+        for block in blocks_list:
             block.ref_cnt -= 1
             if block.ref_cnt == 0 and not block.is_null:
                 if block.block_hash is None or not self.enable_caching:
@@ -737,10 +764,114 @@ class BlockPool:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
+        if self._rankkv is not None and self.enable_caching:
+            blocks_to_evict_last = self._rankkv_rerank_cached(blocks_to_evict_last)
+
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
+
+    def _rankkv_rerank_cached(
+        self, cached_batch: list[KVCacheBlock]
+    ) -> list[KVCacheBlock]:
+        """RankKV post-process: re-rank the cached eviction candidates.
+
+        Assembles the contested region of the keep-set -- the cached blocks
+        of the batch being freed plus the nearest queued cached blocks at the
+        keep end of the free queue -- re-ranks it by the blended
+        multi-criterion score, and splices the result back into the queue.
+
+        Transactional: the queued region blocks are removed only after the
+        re-rank succeeds, one at a time in queue order; if any removal
+        fails, every block removed so far is re-appended in its original
+        queue order and the host (LRU) order is returned for the batch, so
+        the free queue is left exactly as it would be without RankKV.
+        """
+        if not cached_batch:
+            return cached_batch
+        rankkv = self._rankkv
+        assert rankkv is not None
+        region: list[KVCacheBlock] = []
+        removed: list[KVCacheBlock] = []
+        try:
+            cfg = rankkv.config
+            region = self.free_block_queue.get_cached_blocks_from_tail(
+                max(0, cfg.max_rerank_blocks - len(cached_batch)),
+                max_steps=cfg.max_walk_steps,
+            )
+            # The batch blocks are not in the queue yet; the region blocks
+            # are. Defensive dedupe by block id.
+            seen: set[int] = {blk.block_id for blk in cached_batch}
+            combined = list(cached_batch)
+            combined.extend(blk for blk in region if blk.block_id not in seen)
+            if len(combined) < 2:
+                return cached_batch
+            new_order = rankkv.rerank(combined)
+            # Detach the queued region blocks (in original queue order so a
+            # rollback can reconstruct it); the caller re-appends the full
+            # re-ranked list. (Batch blocks are not in the queue.)
+            for blk in region:
+                self.free_block_queue.remove(blk)
+                removed.append(blk)
+            return new_order
+        except Exception:
+            logger.exception(
+                "RankKV re-ranking failed; rolling back queue surgery and "
+                "falling back to LRU order"
+            )
+            if removed:
+                try:
+                    # Restore the removed region prefix at the tail in its
+                    # original order; the caller then appends the batch at
+                    # the tail, reproducing the pre-surgery queue.
+                    self.free_block_queue.append_n(removed)
+                except Exception:
+                    logger.exception(
+                        "RankKV rollback failed; free queue may be "
+                        "inconsistent (%d blocks detached)",
+                        len(removed),
+                    )
+            return cached_batch
+
+    def apply_rankkv_scores(self, batch: RankKVScoreBatch) -> None:
+        """Accumulate one step of worker-reported per-block RankKV scores.
+
+        Called by the scheduler from ``update_from_output`` with the batch
+        shipped in ``ModelRunnerOutput.rankkv_scores``. Blocks are stamped
+        only while they are in active use (``ref_cnt > 0``): a block that
+        was freed and reallocated between scheduling and score arrival has
+        had its accumulators reset and must not inherit the previous
+        request's scores. No-op when the post-process is disabled.
+        """
+        if self._rankkv is None:
+            return
+        for block_id, mass, value_norm, value_tokens in zip(
+            batch.block_ids,
+            batch.attn_mass,
+            batch.value_norm_sum,
+            batch.value_token_counts,
+        ):
+            block = self.blocks[block_id]
+            if block.ref_cnt <= 0:
+                # Score for a block freed before it arrived; drop it.
+                continue
+            block.rankkv_attn_mass += mass
+            block.rankkv_value_norm_sum += value_norm
+            block.rankkv_value_tokens += value_tokens
+
+    def stamp_rankkv_rarity(
+        self, block_ids: Sequence[int], rarities: Sequence[float | None]
+    ) -> None:
+        """Stamp request-local token rarity onto blocks being freed.
+
+        Called by ``KVCacheManager.free`` before the blocks join the free
+        queue. No-op when the post-process is disabled.
+        """
+        if self._rankkv is None:
+            return
+        for block_id, rarity in zip(block_ids, rarities):
+            self.blocks[block_id].rankkv_rarity = rarity
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """evict blocks from the prefix cache by their block IDs.

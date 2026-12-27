@@ -181,6 +181,28 @@ class KVCacheBlock:
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
 
+    # RankKV per-block signals (see vllm.v1.core.rankkv), accumulated over
+    # the block's cache lifetime from worker-reported per-step scores
+    # (RankKVScoreBatch) and stamped at free time with request-local token
+    # rarity. Reset when the block is re-allocated. Always zero/None when
+    # the RankKV post-process is disabled.
+    # Accumulated attention mass: sum over decode steps of the (layer-mean,
+    # head-averaged) attention the request's queries placed on this block's
+    # tokens -- the block-level analog of the paper's accumulated attention
+    # scores.
+    rankkv_attn_mass: float = 0.0
+    # Sum of value-vector l2 norms over this block's tokens (averaged over
+    # observed layers and accumulated over writes); divided by
+    # rankkv_value_tokens this is the block's mean value magnitude, the
+    # vLLM analog of the paper's value-vector information-value term.
+    rankkv_value_norm_sum: float = 0.0
+    # Number of (token, layer) observations backing rankkv_value_norm_sum.
+    rankkv_value_tokens: int = 0
+    # Request-local token rarity (mean token surprisal in bits under the
+    # request's own unigram distribution), stamped at free time. A cheap
+    # scheduler-level proxy for the paper's corpus-IDF token rarity.
+    rankkv_rarity: float | None = None
+
     @property
     def block_hash(self) -> BlockHashWithGroupId | None:
         return self._block_hash
@@ -435,6 +457,40 @@ class FreeKVCacheBlockQueue:
         self.fake_free_list_tail.prev_free_block = last_block
 
         self.num_free_blocks += len(blocks)
+
+    def get_cached_blocks_from_tail(
+        self,
+        max_blocks: int,
+        max_steps: int = 4096,
+    ) -> list[KVCacheBlock]:
+        """Collect up to ``max_blocks`` cached blocks nearest the queue tail
+        (the keep end of the eviction order), in queue order.
+
+        Used by the RankKV re-ranking post-process to assemble the contested
+        region of the keep-set. The backward walk is bounded by ``max_steps``
+        links so the cost stays bounded even on long uncached runs.
+
+        Returns:
+            Cached (hashed, non-null) blocks in queue order, i.e. eviction
+            priority order.
+        """
+        if max_blocks <= 0:
+            return []
+        ret: list[KVCacheBlock] = []
+        steps = 0
+        curr_block = self.fake_free_list_tail.prev_free_block
+        while (
+            curr_block is not None
+            and curr_block is not self.fake_free_list_head
+            and len(ret) < max_blocks
+            and steps < max_steps
+        ):
+            steps += 1
+            if not curr_block.is_null and curr_block.block_hash is not None:
+                ret.append(curr_block)
+            curr_block = curr_block.prev_free_block
+        ret.reverse()
+        return ret
 
     def get_all_free_blocks(self) -> list[KVCacheBlock]:
         """Get all free blocks in the free list. Mainly used for testing.

@@ -262,6 +262,34 @@ class RoutedExpertsLists(NamedTuple):
     slot_mapping: np.ndarray
 
 
+@dataclass
+class RankKVScoreBatch:
+    """Per-step RankKV scores produced by the worker, keyed by block.
+
+    Parallel lists over the blocks that received KV writes or decode
+    attention in the step; ``block_ids`` are pool block ids (the physical
+    block index, identical across KV-cache groups in vLLM v1). Produced by
+    ``vllm.v1.worker.rankkv_scores``; accumulated into the per-block
+    signal fields on ``KVCacheBlock`` by the scheduler (see
+    ``vllm.v1.core.rankkv``).
+
+    - ``attn_mass[b]``: attention the current decode queries placed on the
+      block's tokens this step (layer-mean, head-averaged softmax mass).
+    - ``value_norm_sum[b]`` / ``value_token_counts[b]``: sum of value-vector
+      l2 norms over (token, layer) observations and the observation count;
+      the scheduler accumulates both, so the running mean value norm is
+      ``sum / count``.
+    """
+
+    block_ids: list[int]
+    attn_mass: list[float]
+    value_norm_sum: list[float]
+    value_token_counts: list[int]
+
+    def is_empty(self) -> bool:
+        return not self.block_ids
+
+
 # [num_reqs, <dynamic>]
 # The shape of each element depends on the pooler used
 PoolerOutput: TypeAlias = torch.Tensor | list[torch.Tensor] | list[torch.Tensor | None]
@@ -375,6 +403,16 @@ class ModelRunnerOutput:
 
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
+
+    # Per-step RankKV scores (accumulated attention mass and value-vector
+    # norms, keyed by pool block id), captured by the worker's score
+    # producer. The scheduler accumulates these into the KVCacheBlock
+    # RankKV signal accumulators. ``None`` when RankKV is disabled or the
+    # step produced no scores (e.g. no decode requests). Defined here
+    # (like RoutedExpertsLists) to avoid an import cycle: the scheduler
+    # -side rankkv module sits below ``vllm.v1.request`` in the import
+    # graph, which ``ModelRunnerOutput`` cannot reach.
+    rankkv_scores: "RankKVScoreBatch | None" = None
 
     @staticmethod
     def with_kv_conn_output_only(
